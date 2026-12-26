@@ -3344,6 +3344,16 @@ class ReviewWatcher:
         # state, and because the only durable place to put it is the ledger
         # that cannot be written.
         self._ledger_streak = Streak()
+        # How many of the streak's occurrences were a ledger write failing
+        # MID-PASS (issue #255) rather than the gate refusing a pass: the
+        # recovery line must not call those "skipped pass(es)". Cleared with
+        # the streak.
+        self._ledger_midpass_failures = 0
+        # Whether the ledger gate refused THIS pass (and so already noted
+        # it): a pressure-episode write failing inside the gate's own
+        # janitor run must not fold a second occurrence into the streak in
+        # the same pass (issue #255). Reset by `poll_once`.
+        self._pass_ledger_refused = False
 
     # -- the derived allowlist (repos_source: "bows") ----------------------
 
@@ -8889,6 +8899,7 @@ class ReviewWatcher:
         self._pass_roster = None
         self._pass_requests = {}
         self._pass_floor_logged = False
+        self._pass_ledger_refused = False
 
         # THE LEDGER GATE (issue #62, PR #63 round-1 blocker). Nothing below
         # may run when the ledger cannot record what it does.
@@ -8934,6 +8945,7 @@ class ReviewWatcher:
         # during the substrate incident this whole change is about.
         if not self.config.dry_run and not self.state.writable():
             self._note_ledger_unwritable()
+            self._pass_ledger_refused = True
             # The ledger is unwritable mostly because the volume is full
             # (issue #232, 2026-11-08): the janitor is the one part of the
             # pass that frees space and decides nothing the ledger must
@@ -9510,7 +9522,7 @@ class ReviewWatcher:
                         # so. The ledger-unwritable streak is the vitals'
                         # Needs-you row, raised now rather than on the next
                         # pass's probe.
-                        self._note_ledger_unwritable()
+                        self._note_ledger_write_failed(exc)
         after = self._volume_used_pct()
         if after is not None and after < threshold:
             self._close_pressure_episode(after)
@@ -9568,6 +9580,36 @@ class ReviewWatcher:
             " — this is no longer transient" if crossing else "",
         )
 
+    def _note_ledger_write_failed(self, exc: BaseException) -> None:
+        """Report a ledger write that failed MID-PASS (issue #255): the gate's
+        probe let this pass through, so it is NOT skipped and may still
+        decide -- `_note_ledger_unwritable`'s "skipping this pass entirely"
+        would be false here. It still folds one occurrence into the shared
+        streak, so the vitals' `ledger-unwritable` Needs-you row is raised
+        now; the next pass's probe resolves it if the volume took the write
+        after all. When the gate already refused this pass (the failure came
+        from the janitor run inside the gate), the gate's line covers it and
+        nothing is recorded a second time -- that would inflate the
+        "N consecutive" / "N skipped pass(es)" counts."""
+        if self._pass_ledger_refused:
+            return
+        now = time.monotonic()
+        should_log, crossing = self._ledger_streak.record(now)
+        self._ledger_midpass_failures += 1
+        if not should_log:
+            return
+        log.error(
+            "ledger at %s: a write failed mid-pass (%s: %s)%s — this pass "
+            "was not skipped; the next pass re-probes the ledger before it "
+            "decides anything (%d consecutive, %.0f min)",
+            self.config.state_db,
+            type(exc).__name__,
+            exc,
+            " — this is no longer transient" if crossing else "",
+            self._ledger_streak.count,
+            self._ledger_streak.held(now) / 60,
+        )
+
     def _ledger_unwritable_for(self) -> "float | None":
         """Seconds the ledger has refused passes, or None while it is
         writable: the vitals' `ledger-unwritable` inbox row (issue #232)."""
@@ -9581,14 +9623,23 @@ class ReviewWatcher:
         firewall's recovery line: the operator's last word on a degraded
         daemon must not be the degradation."""
         ended = self._ledger_streak.resolve(time.monotonic())
+        midpass, self._ledger_midpass_failures = (
+            self._ledger_midpass_failures, 0
+        )
         if ended is None:
             return
-        skipped, seconds = ended
+        count, seconds = ended
+        midpass = min(midpass, count)
+        parts = []
+        if count > midpass:
+            parts.append(f"{count - midpass} skipped pass(es)")
+        if midpass:
+            parts.append(f"{midpass} mid-pass write failure(s)")
         log.info(
-            "ledger at %s is writable again after %d skipped pass(es) over "
-            "%.0fs — resuming normal decisions",
+            "ledger at %s is writable again after %s over %.0fs — resuming "
+            "normal decisions",
             self.config.state_db,
-            skipped,
+            " and ".join(parts),
             seconds,
         )
 
