@@ -16,6 +16,14 @@ header).
 
 ## Unreleased
 
+- **A ledger write that fails mid-pass says so** (issue #255; origin
+  TASK-761006641, implementation TASK-1773583340). The volume-pressure write
+  failing on a full volume now logs its own ERROR (`a write failed mid-pass …
+  this pass was not skipped`) instead of the gate's "skipping this pass
+  entirely", and is not folded into the ledger-unwritable streak a second time
+  when the gate already refused the pass; the recovery line counts mid-pass
+  failures apart from skipped passes. The README's sweep INFO-line format now
+  matches the line the janitor prints.
 - **The janitor reclaims a full volume** (issue #253; origin TASK-159618460,
   implementation TASK-360081187). At or above `janitor_critical_pct`
   (`ALISSA_REVIEW_JANITOR_CRITICAL_PCT`, default 92; 0 = off) a sweep runs at

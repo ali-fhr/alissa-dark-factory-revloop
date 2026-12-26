@@ -1433,7 +1433,11 @@ The janitor (`janitor.py`, on by default) runs at the end of a pass, every
   the interval before the next. While the volume stays at or above the line
   no round is spawned: the round stays owed (stage `drained`), with one
   WARNING per pass. A ledger write that fails there (`database or disk is
-  full`) raises the `ledger-unwritable` Needs-you row at once.
+  full`) raises the `ledger-unwritable` Needs-you row at once, with an ERROR
+  of its own (`a write failed mid-pass … this pass was not skipped`) — not
+  the gate's "skipping this pass entirely", and never counted twice when the
+  gate already refused the pass (issue #255). The recovery line counts such
+  failures apart from skipped passes.
 - **Every sweep counts its PR-state questions**: the line ends with how many
   folders were asked about (and how many could not be tied to one PR, or were
   past the read cap) and how the reads answered — open, merged, closed,
@@ -1446,18 +1450,24 @@ The janitor (`janitor.py`, on by default) runs at the end of a pass, every
   own user, dropping the records of the `wt/` worktrees and checkouts just
   removed.
 - **One INFO line per sweep**: `janitor: removed N folder(s), freed X across H
-  hub(s) (F finished review, P past grace); … held by a live round, … inside
-  the grace, … failed, … deferred to the next interval; per hub: <hub> F
-  finished review, P past grace, K held; …; R PR state(s) read, U
-  unreadable`. `finished review` counts the
+  hub(s) (F finished review, P past grace); K held by a live round (B), …
+  inside the grace, … failed, … deferred to the next interval; per hub: <hub>
+  F finished review, P past grace, L critical floor, K held; …; <hub>:
+  <reason> = <size>, …; N folder(s) asked about (U unattributed, C over the
+  read cap); R PR read(s): o open, m merged, c closed, f failed`.
+  `finished review` counts the
   removals of merged or closed PRs' folders inside the grace. `past grace`
-  counts the rest, including the pressure grace's. `held` counts every
+  counts the rest, including the pressure grace's. `critical floor` appears
+  in a hub's tail only when the critical line removed something there.
+  `held` counts every
   folder a round holds, inside the grace or past it (issue #249 — a held
   folder inside the grace used to be counted as `inside the grace`, which
   hid a hold that outlived its round). The per-hub tail lists
-  each hub that reclaimed or held anything. The last tail counts this
-  sweep's PR-state reads and those that could not be read (each one is a
-  DEBUG line naming the PR). When the
+  each hub that reclaimed or held anything; the held-bytes tail after it
+  (largest first) is absent when nothing is held. The last tail is always
+  present: it counts the folders whose PR the sweep asked about and this
+  sweep's PR-state reads by answer (each read that could not be answered is
+  a DEBUG line naming the PR). When the
   workspace volume is at or above `janitor_warn_pct` (default 70, below the
   hosting alert at 75%; `0` = never)
   the sweep also logs **one WARNING** with the percentage, and an INFO line

@@ -429,3 +429,85 @@ def test_a_ledger_write_failing_on_a_full_volume_raises_the_needs_you_at_once(
 
     assert w._ledger_unwritable_for() is not None
     assert w._janitor_pressure_since is None, "the episode stays unopened"
+
+
+def _full(*args):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+def test_a_mid_pass_ledger_failure_does_not_claim_the_pass_was_skipped(
+    tmp_path, disk, monkeypatch, caplog
+):
+    """Issue #255 (1): the gate's probe let this pass through, so the pass
+    is NOT skipped -- the line must say a write failed mid-pass, never the
+    gate's "skipping this pass entirely", and the recovery line must not
+    count it as a skipped pass."""
+    caplog.set_level(logging.INFO)
+    w, _, _ = seat(tmp_path)
+    monkeypatch.setattr(w.state, "record_ping", _full)
+    w._janitor_pressed_sweeps = janitor_mod.PRESSURE_SWEEPS - 1
+
+    w._note_volume(99.0, None, NOW)
+
+    assert w._ledger_unwritable_for() is not None, "the Needs-you row is raised"
+    (line,) = [r for r in caplog.records if "mid-pass" in r.getMessage()]
+    assert line.levelno == logging.ERROR
+    assert "this pass was not skipped" in line.getMessage()
+    assert "database or disk is full" in line.getMessage()
+    assert "skipping this pass entirely" not in caplog.text
+
+    w._note_ledger_writable()
+    assert w._ledger_unwritable_for() is None
+    assert "writable again after 1 mid-pass write failure(s)" in caplog.text
+    assert "skipped pass(es)" not in caplog.text
+
+
+def test_the_recovery_line_counts_skipped_passes_and_mid_pass_failures_apart(
+    tmp_path, disk, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    w, _, _ = seat(tmp_path)
+    monkeypatch.setattr(w.state, "record_ping", _full)
+    w._note_ledger_unwritable()
+    w._note_ledger_unwritable()
+    w._janitor_pressed_sweeps = janitor_mod.PRESSURE_SWEEPS - 1
+    w._note_volume(99.0, None, NOW)
+
+    w._note_ledger_writable()
+    assert ("writable again after 2 skipped pass(es) and 1 mid-pass write "
+            "failure(s)") in caplog.text
+
+
+def test_a_pass_the_gate_refused_counts_once_when_its_janitor_write_fails(
+    tmp_path, disk, monkeypatch, caplog
+):
+    """Issue #255 (2): `poll_once` -> gate -> `_run_janitor` -> `_note_volume`
+    failing its pressure write used to record the streak a second time in
+    the same pass, inflating "N consecutive" / "N skipped pass(es)"."""
+    from alissa.tools.github.revloop.loop import LedgerUnwritable
+
+    caplog.set_level(logging.INFO)
+    w, _, _ = seat(tmp_path)
+    monkeypatch.setattr(w.state, "writable", lambda: False)
+    monkeypatch.setattr(w.state, "record_ping", _full)
+    disk.pct = 99.0
+    w._janitor_pressed_sweeps = janitor_mod.PRESSURE_SWEEPS - 1
+    pressed = []
+    real = w._note_volume
+    monkeypatch.setattr(
+        w, "_note_volume", lambda *a: (pressed.append(a), real(*a))[1]
+    )
+
+    with pytest.raises(LedgerUnwritable):
+        w.poll_once()
+
+    assert pressed, "the gate's janitor run reached the pressure write"
+    assert w._ledger_streak.count == 1
+    assert "mid-pass" not in caplog.text
+    assert "skipping this pass entirely (1 consecutive" in caplog.text
+
+    # The next pass resets the flag: a mid-pass failure there counts again.
+    w._pass_ledger_refused = False
+    w._janitor_pressed_sweeps = janitor_mod.PRESSURE_SWEEPS - 1
+    real(99.0, None, NOW)
+    assert w._ledger_streak.count == 2
