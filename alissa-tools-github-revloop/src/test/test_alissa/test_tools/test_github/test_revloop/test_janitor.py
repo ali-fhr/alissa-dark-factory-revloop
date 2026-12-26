@@ -1147,8 +1147,11 @@ def test_a_dry_run_records_no_volume_pressure_row(ws, monkeypatch, caplog):
 
 def test_a_zero_warn_line_never_presses_or_records(ws, monkeypatch):
     w, _, hub = ws
+    # The critical floor (issue #253) is its own line; off here, so only the
+    # warn line's zero is under test.
     w.config = Config(workspace_root=w.config.workspace_root,
-                      state_path=w.config.state_db, janitor_warn_pct=0)
+                      state_path=w.config.state_db, janitor_warn_pct=0,
+                      janitor_critical_pct=0)
     monkeypatch.setattr(janitor_mod, "disk_used_pct", lambda path: 99.0)
     checkout = young_checkout(hub)
 
@@ -2240,7 +2243,10 @@ def test_the_sweep_line_counts_pr_states_read_and_unreadable(ws, caplog):
     (line,) = [r for r in caplog.records
                if r.getMessage().startswith("janitor: removed")]
     assert line.levelno == logging.INFO
-    assert line.getMessage().endswith("; 0 PR state(s) read, 1 unreadable")
+    assert line.getMessage().endswith(
+        "; 1 folder(s) asked about (0 unattributed, 0 over the read cap); "
+        "1 PR read(s): 0 open, 0 merged, 0 closed, 1 failed"
+    )
     assert any(r.levelno == logging.DEBUG and "acme/widgets#7 unreadable"
                in r.getMessage() for r in caplog.records)
 
@@ -2251,7 +2257,10 @@ def test_the_sweep_line_counts_pr_states_read_and_unreadable(ws, caplog):
         w._run_janitor()
     (line,) = [r.getMessage() for r in caplog.records
                if r.getMessage().startswith("janitor: removed")]
-    assert line.endswith("; 1 PR state(s) read, 0 unreadable")
+    assert line.endswith(
+        "; 1 folder(s) asked about (0 unattributed, 0 over the read cap); "
+        "1 PR read(s): 0 open, 1 merged, 0 closed, 0 failed"
+    )
 
 
 def test_finished_reviews_counts_unreadable_answers_and_raises(tmp_path):
@@ -2264,7 +2273,10 @@ def test_finished_reviews_counts_unreadable_answers_and_raises(tmp_path):
     _, finished = finished_sweep([hub], rows, states)
 
     assert finished.lookups == 3 and finished.unreadable == 1
-    assert finished.read_summary() == "; 2 PR state(s) read, 1 unreadable"
+    assert finished.read_summary() == (
+        "; 3 folder(s) asked about (0 unattributed, 0 over the read cap); "
+        "3 PR read(s): 1 open, 0 merged, 1 closed, 1 failed"
+    )
 
     failing = PrStates({}, error=RuntimeError("API rate limit exceeded"))
     _, finished = finished_sweep([hub], rows, failing)

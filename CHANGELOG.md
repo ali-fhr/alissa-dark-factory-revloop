@@ -16,6 +16,17 @@ header).
 
 ## Unreleased
 
+- **The janitor reclaims a full volume** (issue #253; origin TASK-159618460,
+  implementation TASK-360081187). At or above `janitor_critical_pct`
+  (`ALISSA_REVIEW_JANITOR_CRITICAL_PCT`, default 92; 0 = off) a sweep runs at
+  once and removes every folder no live round holds, oldest first, regardless
+  of grace, until the volume is back under the line, with one WARNING naming
+  the count and the bytes; no round is spawned while the volume stays above
+  it (the round stays owed). A failed ledger write on the full volume raises
+  the `ledger-unwritable` Needs-you at once. The finished-review test now
+  compares repos case-insensitively, so two ledger spellings of one repo no
+  longer leave its folders unattributed, and the sweep line counts the folders
+  asked about and the PR reads by answer (open / merged / closed / failed).
 - **A round still waiting in `alissa tmux queue` holds its janitor folder**
   (issue #251, a finding on the review of #250; origin TASK-287894903,
   implementation TASK-2068387803). Past the 10-minute spawn window the

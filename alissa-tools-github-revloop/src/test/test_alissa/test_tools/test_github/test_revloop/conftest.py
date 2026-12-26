@@ -49,3 +49,21 @@ def isolated_boot_probes(monkeypatch):
         raise CommandError(argv, -1, "not run in tests")
 
     monkeypatch.setattr(probes, "proc_run", refuse)
+
+
+@pytest.fixture(autouse=True)
+def isolated_volume_floor(request, monkeypatch):
+    """Keep the spawn gate's critical-volume read (issue #253) off the host
+    for EVERY test but the floor's own.
+
+    `ReviewWatcher._claim_spawn` stands a round down while the workspace
+    volume is at or above `janitor_critical_pct` (92 by default), and it
+    reads the volume the test's `workspace_root` sits on -- the runner's own
+    disk. A spawn test must not pass or fail on how full the CI machine
+    is, so the reading is "under the line" here; `test_janitor_floor.py`
+    drives it through `janitor.disk_used_pct` itself."""
+    if request.module.__name__.endswith("test_janitor_floor"):
+        return
+    from alissa.tools.github.revloop.loop import ReviewWatcher
+
+    monkeypatch.setattr(ReviewWatcher, "_critical_volume_pct", lambda self: None)
