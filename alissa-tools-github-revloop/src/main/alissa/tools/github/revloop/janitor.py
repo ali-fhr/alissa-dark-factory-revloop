@@ -51,6 +51,12 @@ Four properties everything here is written around:
   still owed for it, it is younger than SPAWN_HOLD_SECONDS, or its session
   still waits in `alissa tmux queue` for a worker slot (issue #251,
   `queued_sessions`).
+* **A critical floor** (issue #253). At or above `janitor_critical_pct`
+  (92 by default) every folder no `Guard` holds is removable whatever its
+  age, oldest first, re-reading the volume before each such removal and
+  stopping once it is back under the line (`RECLAIM_CRITICAL`). The caller
+  runs that sweep on the pass that reads the line, not at the next interval,
+  and spawns no round while the volume stays above it.
 * **Held per folder, never per hub** (issue #232). A live round holds the
   folders it can be shown to own: its PR's scratch folders, the checkout its
   review task names, `REVIEW-pr<N>` for its PR, and the folder the ledger
@@ -153,6 +159,19 @@ SIZE_CACHE_SECONDS = 60 * 60
 # past the grace -- the normal one, or the pressure grace (`past grace`).
 RECLAIM_FINISHED = "finished review"
 RECLAIM_PAST_GRACE = "past grace"
+# Issue #253: removed only because the volume was at or above the critical
+# line, inside every grace and with its review not known to be finished.
+RECLAIM_CRITICAL = "critical floor"
+
+# What one PR-state read answered (issue #253), counted per sweep so a
+# silent "not finished" is visible on the sweep line: GitHub's open, merged
+# or closed-unmerged, or a read that failed (`pr_state` answered None or
+# raised).
+PR_OPEN = "open"
+PR_MERGED = "merged"
+PR_CLOSED = "closed"
+PR_FAILED = "failed"
+_PR_ANSWERS = (PR_OPEN, PR_MERGED, PR_CLOSED)
 
 # At most this many PR-state reads per sweep (studio issue #4761). Each is
 # one `GET pulls/<n>` on the seat's own GitHub client, so it counts against
@@ -361,16 +380,27 @@ class FinishedReviews:
     PRs share, or a folder no row names is UNATTRIBUTED and stays under the
     grace.
 
-    `pr_state(full_name, number)` answers True for a merged or closed PR,
-    False for an open one, None when it could not tell; it is asked once per
-    PR per sweep (this object lives one sweep) and at most `max_lookups`
-    times. `RateLimited`-style failures are the caller's to map to None; a
-    raise here is caught and stops further lookups this sweep."""
+    Repos compare CASE-INSENSITIVELY (issue #253), as GitHub's owner and
+    repo names do: two ledger spellings of one repo (`Owner/4R7-Engine-
+    Workers` and `owner/4r7-engine-workers`) are one PR, not two -- before
+    issue #253 they made every folder of that hub's PRs ambiguous, so
+    unattributed. Folder paths and names are matched case-folded too, so a
+    recorded path whose hub directory differs in case from the one on disk
+    still names its folder.
+
+    `pr_state(full_name, number)` answers `PR_OPEN`, `PR_MERGED` or
+    `PR_CLOSED` (True / False are read as closed / open), or None when it
+    could not tell; it is asked once per PR per sweep (this object lives one
+    sweep) and at most `max_lookups` times. `RateLimited`-style failures are
+    the caller's to map to None; a raise here is caught and stops further
+    lookups this sweep. Every question and every answer is counted
+    (`read_summary`, issue #253): folders asked about, unattributed and past
+    the read cap, and the reads by answer."""
 
     def __init__(
         self,
         rows: "Iterable[dict]",
-        pr_state: "Callable[[str, int], bool | None]",
+        pr_state: "Callable[[str, int], str | bool | None]",
         *,
         max_lookups: int = MAX_PR_LOOKUPS,
     ) -> None:
@@ -378,8 +408,17 @@ class FinishedReviews:
         self._max = max_lookups
         self._answers: "dict[tuple[str, int], bool | None]" = {}
         self._lookups = 0
-        self._unreadable = 0
         self._stopped = False
+        # Issue #253: folders asked about, those no PR could be attributed
+        # to, those whose PR was not read (cap or stop), and reads by answer.
+        self._asked = 0
+        self._unattributed = 0
+        self._unread = 0
+        self._answered: "dict[str, int]" = {
+            key: 0 for key in (*_PR_ANSWERS, PR_FAILED)
+        }
+        # casefolded repo -> the first spelling the ledger used for it.
+        self._spelling: "dict[str, str]" = {}
         # folder key -> PRs, folder NAME (per slug) -> PRs, (slug, task ref)
         # -> PRs, slug -> repo full names.
         self._by_folder: "dict[str, set[tuple[str, int]]]" = {}
@@ -390,6 +429,7 @@ class FinishedReviews:
             repo = str(row.get("repo") or "")
             if "/" not in repo:
                 continue
+            repo = self._spelling.setdefault(repo.casefold(), repo)
             try:
                 pr = (repo, int(row["number"]))
             except (KeyError, TypeError, ValueError):
@@ -398,9 +438,11 @@ class FinishedReviews:
             self._repos.setdefault(slug, set()).add(repo)
             recorded = row.get("folder")
             if recorded:
-                self._by_folder.setdefault(_folder_key(recorded), set()).add(pr)
+                self._by_folder.setdefault(
+                    _folder_key(recorded).casefold(), set()
+                ).add(pr)
                 self._by_name.setdefault(
-                    (slug, os.path.basename(os.fspath(recorded))), set()
+                    (slug, os.path.basename(os.fspath(recorded)).casefold()), set()
                 ).add(pr)
             ref = (row.get("task_ref") or "").strip()
             if ref:
@@ -415,21 +457,39 @@ class FinishedReviews:
     def unreadable(self) -> int:
         """PR-state reads placed this sweep that could not tell (issue #249):
         `pr_state` answered None, or raised."""
-        return self._unreadable
+        return self._answered[PR_FAILED]
+
+    @property
+    def asked(self) -> int:
+        """Folders asked about this sweep (issue #253)."""
+        return self._asked
+
+    def answered(self, answer: str) -> int:
+        """Reads this sweep that answered `answer` (`PR_OPEN`, `PR_MERGED`,
+        `PR_CLOSED` or `PR_FAILED`)."""
+        return self._answered.get(answer, 0)
 
     def read_summary(self) -> str:
-        """The sweep line's PR-state tail (issue #249): `; N PR state(s)
-        read, M unreadable`. Always present, so a sweep that read nothing
-        says so too."""
-        return (f"; {self._lookups - self._unreadable} PR state(s) read, "
-                f"{self._unreadable} unreadable")
+        """The sweep line's PR-state tail (issues #249, #253): `; N folder(s)
+        asked about (U unattributed, C over the read cap); R PR read(s): o
+        open, m merged, c closed, f failed`. Always present, so a
+        sweep that asked about nothing says so too, and a folder kept because
+        its PR could not be named or read is counted, never silent."""
+        counts = self._answered
+        return (
+            f"; {self._asked} folder(s) asked about ({self._unattributed} "
+            f"unattributed, {self._unread} over the read cap); "
+            f"{self._lookups} PR read(s): {counts[PR_OPEN]} open, "
+            f"{counts[PR_MERGED]} merged, {counts[PR_CLOSED]} closed, "
+            f"{counts[PR_FAILED]} failed"
+        )
 
     def pr_of(self, candidate: Candidate) -> "tuple[str, int] | None":
         """The one PR the ledger attributes `candidate` to, or None."""
         slug = candidate.hub_slug
-        prs = self._by_folder.get(_folder_key(candidate.path))
+        prs = self._by_folder.get(_folder_key(candidate.path).casefold())
         if not prs:
-            prs = self._by_name.get((slug, candidate.path.name))
+            prs = self._by_name.get((slug, candidate.path.name.casefold()))
         if not prs and candidate.number is not None:
             repos = self._repos.get(slug, set())
             prs = {(repo, candidate.number) for repo in repos}
@@ -442,15 +502,18 @@ class FinishedReviews:
 
     def __call__(self, candidate: Candidate) -> bool:
         """Whether `candidate`'s PR is known to be merged or closed."""
+        self._asked += 1
         pr = self.pr_of(candidate)
         if pr is None:
+            self._unattributed += 1
             return False
         if pr not in self._answers:
             if self._stopped or self._lookups >= self._max:
+                self._unread += 1
                 return False
             self._lookups += 1
             try:
-                answer = self._pr_state(*pr)
+                answer = _pr_answer(self._pr_state(*pr))
             except Exception as exc:  # noqa: BLE001 -- the sweep must complete
                 log.warning(
                     "janitor: could not read %s#%d's state (%s: %s) — no more "
@@ -458,11 +521,22 @@ class FinishedReviews:
                     pr[0], pr[1], type(exc).__name__, exc,
                 )
                 self._stopped = True
-                answer = None
-            if answer is None:
-                self._unreadable += 1
-            self._answers[pr] = answer
+                answer = PR_FAILED
+            self._answered[answer] += 1
+            self._answers[pr] = answer in (PR_MERGED, PR_CLOSED)
         return self._answers[pr] is True
+
+
+def _pr_answer(answer: object) -> str:
+    """One `pr_state` answer as a `_PR_ANSWERS` member, or PR_FAILED: True
+    reads as closed and False as open (the pre-#253 contract)."""
+    if answer is True:
+        return PR_CLOSED
+    if answer is False:
+        return PR_OPEN
+    if isinstance(answer, str) and answer in _PR_ANSWERS:
+        return answer
+    return PR_FAILED
 
 
 @dataclass
@@ -501,6 +575,11 @@ class SweepResult:
     reclaimed: "dict[str, dict[str, int]]" = field(default_factory=dict)
     # Per hub slug, how many folders a live round held this sweep.
     held_by_hub: "dict[str, int]" = field(default_factory=dict)
+    # Issue #253: whether the volume was at or above its CRITICAL line when
+    # the sweep began, and the bytes the floor alone freed (or, in a dry
+    # run, would free); its count is `reclaimed_count(RECLAIM_CRITICAL)`.
+    critical: bool = False
+    critical_bytes: int = 0
 
     def _reclaim(self, slug: str, why: str) -> None:
         counts = self.reclaimed.setdefault(slug, {})
@@ -567,10 +646,12 @@ def hub_summary(result: SweepResult) -> str:
     parts = []
     for slug in slugs:
         counts = result.reclaimed.get(slug, {})
+        floor = counts.get(RECLAIM_CRITICAL, 0)
         parts.append(
             f"{slug} {counts.get(RECLAIM_FINISHED, 0)} {RECLAIM_FINISHED}, "
             f"{counts.get(RECLAIM_PAST_GRACE, 0)} {RECLAIM_PAST_GRACE}, "
-            f"{result.held_by_hub.get(slug, 0)} held"
+            + (f"{floor} {RECLAIM_CRITICAL}, " if floor else "")
+            + f"{result.held_by_hub.get(slug, 0)} held"
         )
     return ("; per hub: " + "; ".join(parts)) if parts else ""
 
@@ -838,6 +919,7 @@ def sweep(
     under_pressure: "Callable[[], bool] | None" = None,
     sizes: "SizeCache | None" = None,
     finished: "Callable[[Candidate], bool] | None" = None,
+    under_critical: "Callable[[], bool] | None" = None,
 ) -> SweepResult:
     """Remove every candidate under `hubs` older than `grace_seconds` that
     `guard` does not hold, oldest first, then prune each hub's worktree
@@ -884,7 +966,17 @@ def sweep(
     RECLAIM_FINISHED or RECLAIM_PAST_GRACE, and every held folder in
     `held_by_hub` -- inside the grace or past it (issue #249: a held folder
     inside the grace used to be counted in `fresh`, which hid a hold that
-    outlived its round)."""
+    outlived its round).
+
+    The critical floor (issue #253): when `under_critical` is given and
+    answers True at the start of the sweep, a folder `guard` does not hold
+    that every other rule would keep -- inside the grace (the pressure one
+    included) and not a finished review -- is removable too, while
+    `under_critical()`, asked again before each such removal, still answers
+    True (a dry run, which frees nothing, reports every one). Oldest first,
+    like every removal here, under the same per-sweep bound, counted as
+    RECLAIM_CRITICAL and its bytes in `critical_bytes`. A held folder is
+    never removed."""
     result = SweepResult()
     started = clock()
     bounded = False
@@ -894,6 +986,13 @@ def sweep(
         result.pressure = under_pressure()
         if result.pressure:
             shrunk = min(grace_seconds, pressure_grace_seconds)
+    if under_critical is not None:
+        result.critical = under_critical()
+
+    def floor() -> bool:
+        """Whether the critical floor removes a folder every grace keeps."""
+        return result.critical and (dry_run or bool(under_critical and under_critical()))
+
     held_queue: "list[tuple[float, Candidate, str]]" = []
     aged: "list[tuple[float, Candidate]]" = []
     for hub in hub_list:
@@ -917,20 +1016,27 @@ def sweep(
             held_queue.append((mtime, candidate, f"{slug}: {why}"))
             continue
         if age < shrunk:
-            if finished is None or not finished(candidate):
+            if finished is not None and finished(candidate):
+                early, reason = False, RECLAIM_FINISHED
+            elif floor():
+                early, reason = False, RECLAIM_CRITICAL
+            else:
                 result.fresh += 1
                 continue
-            early, reason = False, RECLAIM_FINISHED
         else:
             early = age < grace_seconds
             reason = RECLAIM_PAST_GRACE
             if early and not dry_run and not (under_pressure and under_pressure()):
                 # Back under the line: the normal grace holds again -- unless
-                # the review is finished, which needs none.
-                if finished is None or not finished(candidate):
+                # the review is finished, which needs none, or the volume is
+                # still at or above its critical line.
+                if finished is not None and finished(candidate):
+                    early, reason = False, RECLAIM_FINISHED
+                elif floor():
+                    early, reason = False, RECLAIM_CRITICAL
+                else:
                     result.fresh += 1
                     continue
-                early, reason = False, RECLAIM_FINISHED
         if not bounded:
             taken = len(result.would_remove if dry_run else result.removed)
             bounded = taken >= max_removals or clock() - started >= max_seconds
@@ -946,10 +1052,13 @@ def sweep(
                 "[dry-run] janitor would remove %s (%s, %.1f h old%s)",
                 candidate.path, human(size), age / 3600,
                 ", under pressure" if early
-                else ", review finished" if reason == RECLAIM_FINISHED else "",
+                else ", review finished" if reason == RECLAIM_FINISHED
+                else ", critical floor" if reason == RECLAIM_CRITICAL else "",
             )
             result.would_remove.append((candidate.path, size))
             result._reclaim(slug, reason)
+            if reason == RECLAIM_CRITICAL:
+                result.critical_bytes += size
             if early:
                 result.pressure_removed += 1
             continue
@@ -962,6 +1071,8 @@ def sweep(
         log.debug("janitor: removed %s (%s, %s)", candidate.path, human(size), reason)
         result.removed.append((candidate.path, size))
         result._reclaim(slug, reason)
+        if reason == RECLAIM_CRITICAL:
+            result.critical_bytes += size
         if early:
             result.pressure_removed += 1
     _size_held(held_queue, result, sizes, now=now,

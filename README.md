@@ -188,6 +188,7 @@ else refused by name.
 | `janitor_interval_minutes` | `10` | how often the janitor sweeps; `0` = every pass. The first sweep runs at the end of the first pass. `--janitor-interval-minutes`; environment `ALISSA_REVIEW_JANITOR_INTERVAL_MINUTES` |
 | `janitor_warn_pct` | `70` | workspace-volume usage at or above which a sweep logs one WARNING, shrinks the grace to `janitor_pressure_grace_minutes` and, once three sweeps in a row free nothing, records one `janitor.volume_pressure` loop event per episode; `0` = never, at most `100`. `--janitor-warn-pct`; environment `ALISSA_REVIEW_JANITOR_WARN_PCT` |
 | `janitor_pressure_grace_minutes` | `120` | the grace **under disk pressure**: while the volume is at or above `janitor_warn_pct`, a folder older than this is removable too, oldest first, until the volume is back under the line. `>= 1`; never longer than `janitor_grace_minutes`. File or environment `ALISSA_REVIEW_JANITOR_PRESSURE_GRACE_MINUTES` (no CLI flag) |
+| `janitor_critical_pct` | `92` | the **critical floor**: at or above this volume usage a sweep runs at once and removes every folder no live round holds, oldest first, regardless of grace, until the volume is back under the line (one WARNING with the count and the bytes), and no round is spawned while the volume stays at or above it; `0` = off, at most `100`. File or environment `ALISSA_REVIEW_JANITOR_CRITICAL_PCT` (no CLI flag) |
 | `alissa_endpoint` | `https://api.alissa.app` | the Alissa API base the loop-events and fleet-vitals clients post to **and** the feed listing is read from under `bows` (`GET /v1/ping`, `GET /v1/bodies-of-work?includeShared=true`); the token is the CLI's own `ALISSA_API_TOKEN` from the environment |
 
 #### Who the loop serves
@@ -1423,6 +1424,20 @@ The janitor (`janitor.py`, on by default) runs at the end of a pass, every
   line, or when nothing unheld is left. Held folders are never removed, and
   folders past the normal grace go as always. A dry run reports every folder
   the shorter grace would allow.
+- **At the critical line every grace is off** (issue #253). When the volume
+  is at or above `janitor_critical_pct` (default 92) the sweep runs on that
+  pass instead of waiting for the interval, and removes every folder no live
+  round holds, oldest first, whatever its age, re-reading the volume before
+  each such removal and stopping once it is back under the line. One WARNING
+  gives the count and the bytes. A critical sweep that frees nothing waits for
+  the interval before the next. While the volume stays at or above the line
+  no round is spawned: the round stays owed (stage `drained`), with one
+  WARNING per pass. A ledger write that fails there (`database or disk is
+  full`) raises the `ledger-unwritable` Needs-you row at once.
+- **Every sweep counts its PR-state questions**: the line ends with how many
+  folders were asked about (and how many could not be tied to one PR, or were
+  past the read cap) and how the reads answered — open, merged, closed,
+  failed. Repos compare case-insensitively, as GitHub's names do.
 - **One sweep is bounded** to 25 removals and 120 seconds, checked before
   each removal. Unheld stale folders past the bound are **deferred** to the
   next interval, so a large backlog drains over several sweeps instead of

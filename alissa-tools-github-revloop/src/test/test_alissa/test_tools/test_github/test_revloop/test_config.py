@@ -474,3 +474,33 @@ def test_out_of_range_janitor_values_are_refused(tmp_path, data, message):
 def test_a_malformed_janitor_env_value_names_the_variable(tmp_path, env, value):
     with pytest.raises(ValueError, match=env):
         Config.build(tmp_path, {}, environ={env: value})
+
+
+# -- the janitor's critical floor (issue #253) ---------------------------------
+
+
+def test_the_critical_pct_defaults_to_92_and_reads_its_env_rail(tmp_path):
+    from alissa.tools.github.revloop.config import (
+        CONFIG_KEYS, DEFAULT_JANITOR_CRITICAL_PCT, JANITOR_CRITICAL_PCT_ENV, env_janitor,
+    )
+    assert JANITOR_CRITICAL_PCT_ENV == "ALISSA_REVIEW_JANITOR_CRITICAL_PCT"
+    assert DEFAULT_JANITOR_CRITICAL_PCT == 92
+    assert Config(workspace_root=tmp_path).janitor_critical_pct == 92
+    assert Config.build(tmp_path, {}, environ={}).janitor_critical_pct == 92
+    assert "janitor_critical_pct" in CONFIG_KEYS
+    assert env_janitor({JANITOR_CRITICAL_PCT_ENV: "95"}) == {"janitor_critical_pct": 95}
+    assert env_janitor({JANITOR_CRITICAL_PCT_ENV: "  "}) == {}, "blank falls through"
+    assert Config.build(
+        tmp_path, {"janitor_critical_pct": 90},
+        environ={JANITOR_CRITICAL_PCT_ENV: "96"},
+    ).janitor_critical_pct == 96, "the env outranks the file"
+    assert Config.build(tmp_path, {"janitor_critical_pct": 0}, environ={}).janitor_critical_pct == 0
+    for bad in (-1, 101):
+        with pytest.raises(ValueError, match="janitor_critical_pct must be between 0 and 100"):
+            Config.build(tmp_path, {"janitor_critical_pct": bad}, environ={})
+    with pytest.raises(ValueError, match="ALISSA_REVIEW_JANITOR_CRITICAL_PCT"):
+        env_janitor({JANITOR_CRITICAL_PCT_ENV: "lots"})
+    example = json.loads(
+        (Path(__file__).resolve().parents[7] / "revloop.config.example.json").read_text()
+    )
+    assert example["janitor_critical_pct"] == 92

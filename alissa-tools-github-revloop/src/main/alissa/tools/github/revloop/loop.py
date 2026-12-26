@@ -3068,6 +3068,11 @@ def session_name(pr: PullRequest, round_: int) -> str:
     )
 
 
+def _volume_text(pct: "float | None") -> str:
+    """A volume reading for a log line: `93.4%`, or `unreadable`."""
+    return "unreadable" if pct is None else f"{pct:.1f}%"
+
+
 class ReviewWatcher:
     def __init__(
         self,
@@ -3216,6 +3221,15 @@ class ReviewWatcher:
         # sized at) (issues #185, #187): the held-bytes summary re-walks only
         # what changed or is older than janitor_mod.SIZE_CACHE_SECONDS.
         self._janitor_sizes: "janitor_mod.SizeCache" = {}
+        # Issue #253: whether a volume at or above `janitor_critical_pct`
+        # may sweep at once, ahead of the interval. Cleared by a critical
+        # sweep that freed nothing (or could not run), so a floor with
+        # nothing left to remove is not re-swept every pass; set again by
+        # the next sweep that frees bytes or reads the volume under the line.
+        self._janitor_floor_at_once = True
+        # Whether this pass has logged its critical-line spawn hold (one
+        # line per pass, issue #253). Reset by `poll_once`.
+        self._pass_floor_logged = False
         # The (repo, number, round) whose alive session the stale-round probe
         # just killed as `wedged:first-run-dialog` (issue #136), so the
         # respawn site logs its re-enqueue at INFO instead of a second
@@ -7366,6 +7380,31 @@ class ReviewWatcher:
                 round_,
                 drained=True,
             )
+        floor = self._critical_volume_pct()
+        if floor is not None:
+            # Issue #253: a round makes a folder that can be gigabytes (a
+            # CUDA venv was ~7 GB on 2026-12-26), so none starts on a volume
+            # at or above the critical line. Owed and retried, like a drain:
+            # no spawn row, no round burned. One line per pass.
+            line = self.config.janitor_critical_pct
+            if not self._pass_floor_logged:
+                self._pass_floor_logged = True
+                log.warning(
+                    "janitor: workspace volume %s is %.1f%% used, at or above "
+                    "the %d%% critical line — no round is spawned this pass; "
+                    "held rounds stay queued until the janitor brings it under",
+                    self.config.workspace_root, floor, line,
+                )
+            log.debug("%s round %d: not spawning%s — volume %.1f%% >= %d%%",
+                      pr.slug, round_, where, floor, line)
+            return Decision(
+                Action.QUEUED,
+                f"round {round_} held{where} — the workspace volume is "
+                f"{floor:.1f}% used, at or above the {line}% critical line; "
+                f"retrying once it is back under",
+                round_,
+                drained=True,
+            )
         try:
             if self.config.dry_run:
                 drain = self.state.drain()
@@ -8849,6 +8888,7 @@ class ReviewWatcher:
         self._census_probed = self._census_warned = False
         self._pass_roster = None
         self._pass_requests = {}
+        self._pass_floor_logged = False
 
         # THE LEDGER GATE (issue #62, PR #63 round-1 blocker). Nothing below
         # may run when the ledger cannot record what it does.
@@ -9140,14 +9180,19 @@ class ReviewWatcher:
             return None
         mono = time.monotonic()
         interval = self.config.janitor_interval_minutes * 60
-        if self._janitor_last is not None and mono - self._janitor_last < interval:
+        # Issue #253: at or above the critical line the sweep runs on this
+        # pass, not at the next interval -- unless the last critical sweep
+        # freed nothing, which a re-sweep every pass would not change.
+        critical = self._critical_volume_pct() is not None
+        due = self._janitor_last is None or mono - self._janitor_last >= interval
+        if not due and not (critical and self._janitor_floor_at_once):
             return None
         self._janitor_last = mono
         stamp = time.time() if now is None else now
         pct = self._volume_used_pct()
         pressed = pct is not None and pct >= self.config.janitor_warn_pct
         try:
-            result = self._sweep_workspace(stamp, pressed=pressed)
+            result = self._sweep_workspace(stamp, pressed=pressed, critical=critical)
         except Exception as exc:
             log.warning(
                 "janitor: sweep failed unexpectedly (%s: %s) — nothing more is "
@@ -9155,8 +9200,26 @@ class ReviewWatcher:
                 type(exc).__name__, exc, exc_info=True,
             )
             result = None
+        self._janitor_floor_at_once = not critical or (
+            result is not None and result.freed > 0
+        )
         self._note_volume(pct, result, stamp)
         return result
+
+    def _critical_volume_pct(self) -> "float | None":
+        """The workspace volume's used percentage when it is at or above
+        `janitor_critical_pct` (issue #253), else None -- also when the line
+        is 0 (off), the janitor is off, or the volume cannot be read."""
+        line = self.config.janitor_critical_pct
+        if not line or not self.config.janitor_enabled:
+            return None
+        pct = janitor_mod.disk_used_pct(self.config.workspace_root)
+        return pct if pct is not None and pct >= line else None
+
+    def _volume_critical(self) -> bool:
+        """Whether the volume is, right now, at or above the critical line --
+        asked by the sweep before each removal only the floor allows."""
+        return self._critical_volume_pct() is not None
 
     def _volume_used_pct(self) -> "float | None":
         """The workspace volume's used percentage, or None when
@@ -9174,7 +9237,7 @@ class ReviewWatcher:
         return pct is not None and pct >= self.config.janitor_warn_pct
 
     def _sweep_workspace(
-        self, now: float, *, pressed: bool = False
+        self, now: float, *, pressed: bool = False, critical: bool = False,
     ) -> "janitor_mod.SweepResult | None":
         if not janitor_mod.layout_supported(
             self.config.hub_for, self.config.workspace_root
@@ -9212,7 +9275,20 @@ class ReviewWatcher:
             under_pressure=self._volume_pressed if pressed else None,
             sizes=self._janitor_sizes,
             finished=finished,
+            under_critical=self._volume_critical if critical else None,
         )
+        if result.critical:
+            log.warning(
+                "janitor: volume at or above the %d%% critical line — %s %d "
+                "folder(s) (%s) inside the grace regardless of it, oldest "
+                "first; %d held by a live round kept; volume now %s",
+                self.config.janitor_critical_pct,
+                "would remove" if self.config.dry_run else "removed",
+                result.reclaimed_count(janitor_mod.RECLAIM_CRITICAL),
+                janitor_mod.human(result.critical_bytes),
+                len(result.held),
+                _volume_text(janitor_mod.disk_used_pct(self.config.workspace_root)),
+            )
         if result.pressure:
             log.info(
                 "janitor: volume at or above %d%% — the grace dropped to %d "
@@ -9274,13 +9350,16 @@ class ReviewWatcher:
                         "attributed to a finished review this sweep", exc)
         rows += self.state.read_review_tasks()
 
-        def pr_state(full_name: str, number: int) -> "bool | None":
+        def pr_state(full_name: str, number: int) -> "str | None":
             owner, _, repo = full_name.partition("/")
             try:
-                return self.github.pull_request(owner, repo, number).is_terminal
+                pr = self.github.pull_request(owner, repo, number)
             except CommandError as exc:
                 log.debug("janitor: %s#%d unreadable (%s)", full_name, number, exc)
                 return None
+            if pr.merged:
+                return janitor_mod.PR_MERGED
+            return janitor_mod.PR_CLOSED if pr.is_terminal else janitor_mod.PR_OPEN
 
         return janitor_mod.FinishedReviews(rows, pr_state)
 
@@ -9425,6 +9504,13 @@ class ReviewWatcher:
                         "janitor: could not record the volume-pressure episode "
                         "(%s: %s)", type(exc).__name__, exc,
                     )
+                    if isinstance(exc, sqlite3.Error):
+                        # Issue #253: on 2026-12-26 this write failed with
+                        # "database or disk is full" and nothing else said
+                        # so. The ledger-unwritable streak is the vitals'
+                        # Needs-you row, raised now rather than on the next
+                        # pass's probe.
+                        self._note_ledger_unwritable()
         after = self._volume_used_pct()
         if after is not None and after < threshold:
             self._close_pressure_episode(after)

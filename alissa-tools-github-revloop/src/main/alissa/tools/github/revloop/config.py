@@ -214,6 +214,7 @@ CONFIG_KEYS = (
     "janitor_interval_minutes",
     "janitor_warn_pct",
     "janitor_pressure_grace_minutes",
+    "janitor_critical_pct",
     "alissa_endpoint",
     "dry_run",
 )
@@ -250,6 +251,8 @@ JANITOR_INTERVAL_MINUTES_ENV = "ALISSA_REVIEW_JANITOR_INTERVAL_MINUTES"
 JANITOR_WARN_PCT_ENV = "ALISSA_REVIEW_JANITOR_WARN_PCT"
 # The fifth (issue #177): the grace under disk pressure.
 JANITOR_PRESSURE_GRACE_MINUTES_ENV = "ALISSA_REVIEW_JANITOR_PRESSURE_GRACE_MINUTES"
+# The sixth (issue #253): the critical floor.
+JANITOR_CRITICAL_PCT_ENV = "ALISSA_REVIEW_JANITOR_CRITICAL_PCT"
 
 # The plan directive's two allowlists (issue #148; genloop design §6.1, D12).
 # A PR gets the PLAN directive only when all four signals hold, and two of
@@ -471,6 +474,7 @@ def env_janitor(environ: "Mapping[str, str] | None" = None) -> "dict[str, Any]":
             "janitor_pressure_grace_minutes", JANITOR_PRESSURE_GRACE_MINUTES_ENV,
             "number of minutes",
         ),
+        ("janitor_critical_pct", JANITOR_CRITICAL_PCT_ENV, "percentage"),
     ):
         value = _env_int(name, what, environ)
         if value is not None:
@@ -765,6 +769,15 @@ DEFAULT_JANITOR_WARN_PCT = 70
 # folder has ended -- and the live-session / open-round guard holds the rest.
 # On 2026-10-18 a day's grace kept 119 dead checkouts on a full volume.
 DEFAULT_JANITOR_PRESSURE_GRACE_MINUTES = 120
+
+# The CRITICAL floor (issue #253): at or above this used percentage a sweep
+# removes every folder no live round holds, oldest first, whatever its age,
+# until the volume is back under the line -- and it runs on the pass that
+# reads it, not at the next interval. While the volume is at or above it no
+# round is spawned (the round stays owed). 0 = off. 92: on 2026-12-26 two
+# rounds of a ~7 GB-per-folder hub took a 50 GB volume from 70.7% to 100% in
+# one sweep interval, and a full volume makes the ledger unwritable.
+DEFAULT_JANITOR_CRITICAL_PCT = 92
 
 
 # -- the product-stability guard (issue #105) ---------------------------------
@@ -1108,6 +1121,10 @@ class Config:
     janitor_interval_minutes: int = DEFAULT_JANITOR_INTERVAL_MINUTES
     janitor_warn_pct: int = DEFAULT_JANITOR_WARN_PCT
     janitor_pressure_grace_minutes: int = DEFAULT_JANITOR_PRESSURE_GRACE_MINUTES
+    # At or above `janitor_critical_pct` (issue #253; 0 = off) the sweep
+    # ignores every grace for unheld folders, runs at once, and no round is
+    # spawned.
+    janitor_critical_pct: int = DEFAULT_JANITOR_CRITICAL_PCT
 
     dry_run: bool = False
 
@@ -1635,6 +1652,12 @@ class Config:
                 f"janitor_pressure_grace_minutes must be >= 1, "
                 f"got {janitor_pressure_grace}"
             )
+        janitor_critical = int(raw.get("janitor_critical_pct", cls.janitor_critical_pct))
+        if not 0 <= janitor_critical <= 100:
+            raise ValueError(
+                f"janitor_critical_pct must be between 0 and 100 (0 = off), "
+                f"got {janitor_critical}"
+            )
 
         state_path = raw.get("state_path")
         return cls(
@@ -1682,6 +1705,7 @@ class Config:
             janitor_interval_minutes=janitor_interval,
             janitor_warn_pct=janitor_warn,
             janitor_pressure_grace_minutes=janitor_pressure_grace,
+            janitor_critical_pct=janitor_critical,
             alissa_endpoint=endpoint,
             dry_run=bool(raw.get("dry_run", False)),
         )
